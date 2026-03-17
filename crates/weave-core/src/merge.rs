@@ -16,7 +16,7 @@ use sem_core::parser::registry::ParserRegistry;
 static PARSER_REGISTRY: LazyLock<ParserRegistry> = LazyLock::new(create_default_registry);
 
 use crate::conflict::{classify_conflict, ConflictKind, EntityConflict, MarkerFormat, MergeStats};
-use crate::region::{extract_regions, EntityRegion, FileRegion};
+use crate::region::{extract_regions, EntityRegion, FileRegion, InterstitialRegion};
 use crate::validate::SemanticWarning;
 use crate::reconstruct::reconstruct;
 
@@ -475,16 +475,27 @@ pub fn entity_merge_with_registry(
         }
     }
 
+    // Collapse regions for entities whose final resolution is Deleted.
+    // This is safe only when the entity will not be emitted during
+    // reconstruction. It must not run for delete-vs-modify conflicts or
+    // any resolution that still emits the entity, because reconstruct
+    // relies on the entity remaining in region ordering for skeleton
+    // placement and find_predecessor_in_regions lookup.
+    let base_regions_collapsed = collapse_resolved_deleted_regions(&base_regions, &resolved_entities);
+    let ours_regions_collapsed = collapse_resolved_deleted_regions(&ours_regions, &resolved_entities);
+    let theirs_regions_collapsed = collapse_resolved_deleted_regions(&theirs_regions, &resolved_entities);
+
     // Merge interstitial regions
     let (merged_interstitials, interstitial_conflicts) =
-        merge_interstitials(&base_regions, &ours_regions, &theirs_regions, marker_format);
+        merge_interstitials(&base_regions_collapsed, &ours_regions_collapsed, &theirs_regions_collapsed, marker_format);
     stats.entities_conflicted += interstitial_conflicts.len();
     conflicts.extend(interstitial_conflicts);
 
-    // Reconstruct the file
+    // Reconstruct using collapsed regions. Interstitial keys match because
+    // only resolved-Deleted entities were removed from the region ordering.
     let content = reconstruct(
-        &ours_regions,
-        &theirs_regions,
+        &ours_regions_collapsed,
+        &theirs_regions_collapsed,
         &theirs_entities,
         &ours_entity_map,
         &resolved_entities,
@@ -986,6 +997,99 @@ fn git_merge_string(base: &str, ours: &str, theirs: &str) -> Option<String> {
         String::from_utf8(output.stdout).ok()
     } else {
         None
+    }
+}
+
+/// Normalize interstitial keys only for entities whose final merge resolution
+/// is `Deleted`. Removes those entities from the region list and merges their
+/// surrounding interstitials into a single interstitial keyed by the surviving
+/// neighbor entities, so keys align across all three versions.
+///
+/// This must not run for delete-vs-modify conflicts or any resolution that
+/// still emits the entity, because reconstruction relies on the entity
+/// remaining present in region ordering for skeleton placement and
+/// predecessor lookup.
+fn collapse_resolved_deleted_regions(
+    regions: &[FileRegion],
+    resolved: &HashMap<String, ResolvedEntity>,
+) -> Vec<FileRegion> {
+    let mut result: Vec<FileRegion> = Vec::new();
+
+    for region in regions {
+        match region {
+            FileRegion::Entity(e) => {
+                if matches!(resolved.get(&e.entity_id), Some(ResolvedEntity::Deleted)) {
+                    // Entity is deleted; absorb into the adjacent interstitial.
+                    // If the previous region is already an interstitial, extend it.
+                    // Otherwise, create a new interstitial with a placeholder key
+                    // (will be re-keyed below).
+                    match result.last_mut() {
+                        Some(FileRegion::Interstitial(_)) => {
+                            // The entity's content is intentionally discarded. The
+                            // preceding interstitial now spans past the deleted entity
+                            // and will merge with the next interstitial.
+                        }
+                        _ => {
+                            // No preceding interstitial; insert an empty one as anchor
+                            result.push(FileRegion::Interstitial(InterstitialRegion {
+                                position_key: String::new(),
+                                content: String::new(),
+                            }));
+                        }
+                    }
+                } else {
+                    result.push(region.clone());
+                }
+            }
+            FileRegion::Interstitial(i) => {
+                // If the previous region is already an interstitial (because we
+                // collapsed a deleted entity between them), merge the content.
+                match result.last_mut() {
+                    Some(FileRegion::Interstitial(prev)) => {
+                        prev.content.push_str(&i.content);
+                    }
+                    _ => {
+                        result.push(region.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Re-key interstitials based on their new neighboring entities.
+    rekey_interstitials(&mut result);
+    result
+}
+
+/// Assign correct `position_key` values to interstitials based on the entities
+/// they sit between after collapsing.
+fn rekey_interstitials(regions: &mut [FileRegion]) {
+    // Collect entity IDs at each index (owned) to avoid borrow conflicts.
+    let entity_ids: Vec<Option<String>> = regions
+        .iter()
+        .map(|r| match r {
+            FileRegion::Entity(e) => Some(e.entity_id.clone()),
+            _ => None,
+        })
+        .collect();
+
+    for idx in 0..regions.len() {
+        if let FileRegion::Interstitial(ref mut inter) = regions[idx] {
+            let prev_entity = entity_ids[..idx]
+                .iter()
+                .rev()
+                .find_map(|id| id.as_deref());
+            let next_entity = entity_ids[idx + 1..]
+                .iter()
+                .find_map(|id| id.as_deref());
+
+            inter.position_key = match (prev_entity, next_entity) {
+                (None, Some(_)) => "file_header".to_string(),
+                (Some(prev), Some(next)) => format!("between:{}:{}", prev, next),
+                (Some(_), None) => "file_footer".to_string(),
+                (None, None) => "file_only".to_string(),
+            };
+        }
     }
 }
 
@@ -4223,5 +4327,125 @@ export function bar() {
         assert!(result.content.contains("import {"), "import {{ must not be dropped");
         assert!(result.content.contains("type d,"), "ours addition must be present");
         assert!(result.content.contains("} from \"./foo\""), "closing must be present");
+    }
+
+    #[test]
+    fn test_interstitial_survives_entity_deletion() {
+        // When one side deletes an entity that sits between two interstitial
+        // regions, the interstitial keys diverge across versions. Content in
+        // those interstitials (e.g. import blocks) must not be lost.
+        //
+        // Base structure:
+        //   file_header (3 lines)
+        //   entity: oldUtil (const oldUtil = require('./old'))
+        //   entity: EventEmitter (const EventEmitter = require('events'))
+        //   interstitial between EventEmitter and destructuredImport (has imports!)
+        //   entity: destructuredImport (const { run } = require('./lib'))
+        //   interstitial between destructuredImport and handleFailure
+        //   entity: handleFailure
+        //
+        // Ours: adds one import in the interstitial, keeps all entities
+        // Theirs: deletes oldUtil + destructuredImport, rewrites imports
+        //
+        // The interstitial containing imports is keyed to the deleted entities,
+        // so it gets a different key in theirs → content is lost.
+        let base = r#"import * as dotenv from 'dotenv';
+dotenv.config();
+
+const oldUtil = require('./oldUtil');
+const EventEmitter = require('events');
+EventEmitter.defaultMaxListeners = 50;
+
+import * as taskA from './taskA';
+import * as taskB from './taskB';
+import * as taskC from './taskC';
+
+const {
+  run,
+  addParam
+} = require('./lib');
+
+import { wrap } from './wrapper';
+import { v4 as uuidv4 } from 'uuid';
+
+function handleFailure(job: any, err: any) {
+  console.error('failed', err);
+}
+
+const activeQueues = [
+  { queue: 'a', processor: taskA.process },
+  { queue: 'b', processor: taskB.process },
+];
+"#;
+        let ours = r#"import * as dotenv from 'dotenv';
+dotenv.config();
+
+const oldUtil = require('./oldUtil');
+const EventEmitter = require('events');
+EventEmitter.defaultMaxListeners = 50;
+
+import * as taskA from './taskA';
+import * as taskB from './taskB';
+import * as taskC from './taskC';
+import * as taskD from './taskD';
+
+const {
+  run,
+  addParam
+} = require('./lib');
+
+import { wrap } from './wrapper';
+import { v4 as uuidv4 } from 'uuid';
+
+function handleFailure(job: any, err: any) {
+  console.error('failed', err);
+}
+
+const activeQueues = [
+  { queue: 'a', processor: taskA.process },
+  { queue: 'b', processor: taskB.process },
+  { queue: 'd', processor: taskD.process },
+];
+"#;
+        let theirs = r#"import * as dotenv from 'dotenv';
+dotenv.config();
+
+const EventEmitter = require('events');
+EventEmitter.defaultMaxListeners = 50;
+
+import * as taskA from './taskA';
+import * as taskB from './taskB';
+import * as taskC from './taskC';
+import { run, addParam } from './lib';
+import { v4 as uuidv4 } from 'uuid';
+
+function handleFailure(job: any, err: any) {
+  console.error('failed', err);
+}
+
+const activeQueues = [
+  { queue: 'a', processor: taskA.process },
+  { queue: 'b', processor: taskB.process },
+];
+"#;
+        let result = entity_merge(base, ours, theirs, "test.ts");
+        eprintln!("Interstitial entity deletion: clean={}, content:\n{}", result.is_clean(), result.content);
+
+        // Imports present in all three versions must survive
+        assert!(result.content.contains("import * as taskA"), "taskA import must survive, got:\n{}", result.content);
+        assert!(result.content.contains("import * as taskB"), "taskB import must survive, got:\n{}", result.content);
+        assert!(result.content.contains("import * as taskC"), "taskC import must survive, got:\n{}", result.content);
+        // Ours-added import must survive
+        assert!(result.content.contains("import * as taskD"), "ours-added taskD import must survive, got:\n{}", result.content);
+        // Theirs' replacement import must survive
+        assert!(result.content.contains("import { run, addParam }"), "theirs replacement import must survive, got:\n{}", result.content);
+        // Deleted entities should be gone
+        assert!(!result.content.contains("oldUtil"), "deleted oldUtil should not appear, got:\n{}", result.content);
+        assert!(!result.content.contains("require('./lib')"), "deleted destructured require should not appear, got:\n{}", result.content);
+        // Other entities must survive
+        assert!(result.content.contains("function handleFailure"), "handleFailure must survive, got:\n{}", result.content);
+        assert!(result.content.contains("const activeQueues"), "activeQueues must survive, got:\n{}", result.content);
+        // Ours-added queue entry must survive
+        assert!(result.content.contains("taskD.process"), "ours-added queue entry must survive, got:\n{}", result.content);
     }
 }
